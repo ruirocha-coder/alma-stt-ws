@@ -1,3 +1,4 @@
+// index.js (ou o entrypoint do teu micro-serviço alma-stt-ws)
 import http from "http";
 import { WebSocketServer, WebSocket } from "ws";
 import { URL } from "url";
@@ -5,16 +6,17 @@ import { URL } from "url";
 const PORT = process.env.PORT || 8080;
 const DEEPGRAM_API_KEY = process.env.DEEPGRAM_API_KEY;
 
-// Modelo / língua — podes mudar mais tarde sem re-deploy (só restart)
+// Modelo / língua — configuráveis
 const DG_MODEL = process.env.DG_MODEL || "nova-2-general";
 const DG_LANGUAGE = process.env.DG_LANGUAGE || "pt-PT"; // "pt" também funciona
-const DG_SAMPLE_RATE = Number(process.env.DG_SAMPLE_RATE || 16000); // PCM 16 kHz
+const DG_SAMPLE_RATE = Number(process.env.DG_SAMPLE_RATE || 16000); // PCM 16k
+const DG_ENDPOINTING_MS = Number(process.env.DG_ENDPOINTING_MS || 1200); // silêncio para fechar frase
+const UTTERANCE_FLUSH_MS = Number(process.env.UTTERANCE_FLUSH_MS || 700); // debounce para “colar” finals
 
 if (!DEEPGRAM_API_KEY) {
   console.warn("⚠️  DEEPGRAM_API_KEY não definida. O WS vai recusar ligações.");
 }
 
-// HTTP simples (healthcheck)
 const server = http.createServer((req, res) => {
   if (req.url === "/health") {
     res.writeHead(200, { "Content-Type": "text/plain" });
@@ -25,18 +27,15 @@ const server = http.createServer((req, res) => {
   res.end("Alma STT WS (Deepgram proxy)");
 });
 
-// WebSocket /stt
 const wss = new WebSocketServer({ server, path: "/stt" });
 
-wss.on("connection", (client, req) => {
+wss.on("connection", (client) => {
   if (!DEEPGRAM_API_KEY) {
-    try {
-      client.close(1011, "DEEPGRAM_API_KEY missing");
-    } catch {}
+    try { client.close(1011, "DEEPGRAM_API_KEY missing"); } catch {}
     return;
   }
 
-  // Cria a ligação Realtime para Deepgram
+  // Ligação Realtime à Deepgram
   const dgURL = new URL("wss://api.deepgram.com/v1/listen");
   dgURL.searchParams.set("model", DG_MODEL);
   dgURL.searchParams.set("language", DG_LANGUAGE);
@@ -44,15 +43,30 @@ wss.on("connection", (client, req) => {
   dgURL.searchParams.set("sample_rate", String(DG_SAMPLE_RATE));
   dgURL.searchParams.set("smart_format", "true");
   dgURL.searchParams.set("interim_results", "true");
+  dgURL.searchParams.set("endpointing", String(DG_ENDPOINTING_MS));
+  dgURL.searchParams.set("no_delay", "true"); // latência mais baixa
 
   const dg = new WebSocket(dgURL.toString(), {
     headers: { Authorization: "Token " + DEEPGRAM_API_KEY },
   });
 
-  let clientAlive = true;
-  let dgAlive = false;
+  // Agregador de frase
+  let agg = "";
+  let flushTimer = null;
 
-  // Keepalive para Railway não cortar ligações inativas
+  function flushUtterance(immediate = false) {
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+    const out = agg.replace(/\s+/g, " ").trim();
+    agg = "";
+    if (out) sendSafe(client, { type: "utterance", transcript: out });
+  }
+
+  function scheduleFlush() {
+    if (flushTimer) { clearTimeout(flushTimer); }
+    flushTimer = setTimeout(() => flushUtterance(), UTTERANCE_FLUSH_MS);
+  }
+
+  // Keepalive
   const pingIv = setInterval(() => {
     try {
       if (client.readyState === WebSocket.OPEN) client.ping();
@@ -60,76 +74,81 @@ wss.on("connection", (client, req) => {
     } catch {}
   }, 15000);
 
-  client.on("pong", () => {
-    clientAlive = true;
-  });
-
-  dg.on("open", () => {
-    dgAlive = true;
-    safeSend(client, { type: "ready" });
-  });
+  dg.on("open", () => sendSafe(client, { type: "ready" }));
 
   dg.on("message", (data, isBinary) => {
-    if (isBinary) return; // DG envia texto (JSON) nas mensagens de transcript
-    try {
-      const msg = JSON.parse(data.toString());
-      // Deepgram retorna: { is_final, channel: { alternatives: [{ transcript: "..." }] } }
-      const transcript = msg?.channel?.alternatives?.[0]?.transcript ?? "";
-      const isFinal = !!msg?.is_final;
-      if (transcript) {
-        safeSend(client, { type: "transcript", transcript, isFinal });
+    if (isBinary) return;
+    let msg;
+    try { msg = JSON.parse(data.toString()); }
+    catch { return; }
+
+    const transcript = msg?.channel?.alternatives?.[0]?.transcript ?? "";
+    const isFinal = !!msg?.is_final;
+    // Alguns modelos podem sinalizar um “speech_final”/“utterance_end” — se vier, usamos para flush imediato
+    const utteranceEnded =
+      !!msg?.speech_final || msg?.type === "UtteranceEnd" || msg?.type === "utterance_end";
+
+    // Parciais vão para UI (opcional)
+    if (!isFinal && transcript) {
+      sendSafe(client, { type: "partial", transcript });
+      return;
+    }
+
+    // Finals — agregamos e decidimos quando emitir uma única frase
+    if (isFinal && transcript) {
+      if (agg) agg += " ";
+      agg += transcript;
+
+      const hasPunct = /[.!?…:]\s*$/.test(transcript);
+      const words = agg.trim().split(/\s+/).filter(Boolean).length;
+
+      if (utteranceEnded || hasPunct || words >= 7) {
+        flushUtterance(true);
+      } else {
+        scheduleFlush();
       }
-    } catch (e) {
-      safeSend(client, { type: "error", source: "deepgram-parse", message: String(e) });
+      return;
+    }
+
+    // Outros tipos de mensagens de erro/info
+    if (msg?.error) {
+      sendSafe(client, { type: "error", source: "deepgram", message: String(msg.error) });
     }
   });
 
   dg.on("error", (err) => {
-    safeSend(client, { type: "error", source: "deepgram", message: String(err) });
+    sendSafe(client, { type: "error", source: "deepgram", message: String(err) });
     try { client.close(1011, "deepgram error"); } catch {}
   });
 
   dg.on("close", () => {
-    dgAlive = false;
-    safeSend(client, { type: "end" });
+    flushUtterance(true);
     try { client.close(1000, "deepgram closed"); } catch {}
   });
 
   client.on("message", (data, isBinary) => {
-    // O frontend deve enviar PCM16 16k (ArrayBuffer) continuamente enquanto fala.
+    // Binário: frames PCM16/16k do browser
     if (isBinary) {
-      if (dg.readyState === WebSocket.OPEN) {
-        dg.send(data, { binary: true });
-      }
+      if (dg.readyState === WebSocket.OPEN) dg.send(data, { binary: true });
       return;
     }
 
-    // Mensagens de controlo (texto)
-    const text = data.toString();
-    if (text === "end" || text === "stop") {
-      // Fechar stream no Deepgram
-      if (dg.readyState === WebSocket.OPEN) {
-        dg.send(JSON.stringify({ type: "CloseStream" }));
-      }
+    // Texto: control messages
+    const text = data.toString().trim();
+
+    if (text === "stop" || text === "end") {
+      // força fecho de enunciado
+      try { if (dg.readyState === WebSocket.OPEN) dg.send(JSON.stringify({ type: "CloseStream" })); }
+      catch {}
+      // vamos esvaziar o que estiver acumulado em breve
+      scheduleFlush();
       return;
     }
 
-    // Se o cliente quiser trocar settings on-the-fly (opcional)
-    // e.g.: {type:"config", language:"pt-PT"}
-    try {
-      const j = JSON.parse(text);
-      if (j?.type === "config") {
-        // Nota: Deepgram Realtime não muda estes via mensagem depois de abrir
-        // (estão no query string). Se quiseres, fecha e reabre com novos params.
-        safeSend(client, { type: "info", message: "Config update not supported live." });
-      }
-    } catch {
-      // ignora
-    }
+    // Futuro: aceitar “config” on-the-fly e reabrir DG com novos params, se precisares.
   });
 
-  client.on("error", (err) => {
-    // Erro do cliente — fecha ambos
+  client.on("error", () => {
     try { client.close(); } catch {}
     try { if (dg.readyState === WebSocket.OPEN) dg.close(); } catch {}
   });
@@ -140,15 +159,12 @@ wss.on("connection", (client, req) => {
   });
 });
 
-function safeSend(ws, obj) {
-  try {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(obj));
-    }
-  } catch {}
+function sendSafe(ws, obj) {
+  try { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); }
+  catch {}
 }
 
 server.listen(PORT, () => {
   console.log(`🔊 Alma STT WS a escutar na porta ${PORT}`);
-  console.log(`   Deepgram: model=${DG_MODEL} lang=${DG_LANGUAGE} sr=${DG_SAMPLE_RATE}`);
+  console.log(`   Deepgram: model=${DG_MODEL} lang=${DG_LANGUAGE} sr=${DG_SAMPLE_RATE} endpointing=${DG_ENDPOINTING_MS}ms`);
 });
